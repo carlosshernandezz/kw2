@@ -20,7 +20,20 @@ const CLOUD_PHASES = new Set<CloudSyncPhase>([
 
 // Corre la sincronizacion con el Sheet y devuelve su salida.
 export async function POST(request: Request) {
-  const hasCloudSyncConfig = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  const hasCloudSyncConfig = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+  const isVercel = Boolean(process.env.VERCEL);
+
+  if (isVercel && !hasCloudSyncConfig) {
+    return NextResponse.json(
+      {
+        ok: false,
+        output:
+          'La sincronizacion cloud requiere GOOGLE_SERVICE_ACCOUNT_JSON. Configurala en Vercel para Production y Preview, vuelve a desplegar y reintenta. No se modifico el Google Sheet.',
+      },
+      { status: 503 },
+    );
+  }
+
   if (hasCloudSyncConfig) {
     try {
       const body = await request.json().catch(() => ({}));
