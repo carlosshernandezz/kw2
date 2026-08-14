@@ -1,5 +1,6 @@
 'use client';
 
+import { LoaderCircle, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 
 export default function SyncButton() {
@@ -100,15 +101,17 @@ export default function SyncButton() {
   return (
     <div>
       <button
-        onClick={sync}
+        className="inline-flex h-10 items-center gap-2 rounded-lg bg-slate-900 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
         disabled={busy}
-        className="rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-50"
+        onClick={sync}
+        type="button"
       >
-        {busy ? 'Sincronizando con el Sheet…' : 'Sincronizar con el Sheet'}
+        {busy ? <LoaderCircle className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+        {busy ? 'Sincronizando con el Sheet' : 'Sincronizar el Sheet'}
       </button>
-      {busy && <p className="mt-2 text-sm text-slate-500">Esto corre por etapas para evitar cortes de Vercel. Puede tardar varios minutos.</p>}
+      {busy && <p className="mt-3 text-sm text-slate-500">La sincronización corre por etapas y puede tardar varios minutos.</p>}
       {output && (
-        <pre className={'mt-3 max-h-80 overflow-auto rounded-lg border p-3 text-xs whitespace-pre-wrap ' + (ok ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-rose-200 bg-rose-50 text-rose-700')}>
+        <pre className={'mt-4 max-h-80 overflow-auto rounded-lg border px-4 py-3 text-xs leading-5 whitespace-pre-wrap ' + (ok ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-rose-200 bg-rose-50 text-rose-700')}>
           {output}
         </pre>
       )}
