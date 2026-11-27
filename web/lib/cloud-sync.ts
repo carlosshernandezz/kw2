@@ -28,6 +28,9 @@ const ACCOUNT_SPECS: Record<string, AccountSpec> = {
   RRR: { medium: 'bs', currency: 'VES' },
   SSS: { medium: 'bs', currency: 'VES', feeRate: 0.0025 },
   UUU: { medium: 'zelle', currency: 'USD' },
+  JJJ: { medium: 'usdt', currency: 'USDT' }, // BINANCE JM (Binance de Jochiwi)
+  NNN: { medium: 'usdt', currency: 'USDT' }, // TRUST WALLET
+  VVV: { medium: 'other', currency: 'USD' }, // BAZ BOFA (Bank of America empresarial, USD)
   YYY: { medium: 'commission', currency: 'USD' },
   ZZZ: { medium: 'expense', currency: 'USD' },
 };
