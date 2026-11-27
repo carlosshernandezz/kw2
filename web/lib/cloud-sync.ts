@@ -296,6 +296,28 @@ function parseBinanceTime(v: unknown): string | null {
   return `20${m[1]}-${m[2]}-${m[3]}T${m[4]}-04:00`;
 }
 
+// Regla confirmada (12-jun-2026, binance-rules.ts): solo se concilian filas de
+// Coin USDT, excluyendo la cuenta "USD-M Futures" y los movimientos internos
+// entre billeteras propias / rendimiento de Binance Earn.
+const BINANCE_EXCLUDED_ACCOUNTS = new Set(['usd-m futures']);
+const BINANCE_EXCLUDED_OPERATIONS = new Set([
+  'binance convert',
+  'transfer between main and funding wallet',
+  'transfer between spot account and um futures account',
+  'transfer funds to spot',
+  'transfer funds to funding wallet',
+  'transfer between spot and funding',
+  'transfer between spot and um futures',
+  'simple earn flexible subscription',
+  'simple earn flexible interest',
+]);
+function isRelevantBinance(account: unknown, operation: unknown, coin: unknown): boolean {
+  if (String(coin ?? '').trim().toUpperCase() !== 'USDT') return false;
+  if (BINANCE_EXCLUDED_ACCOUNTS.has(String(account ?? '').trim().toLowerCase())) return false;
+  if (BINANCE_EXCLUDED_OPERATIONS.has(String(operation ?? '').trim().toLowerCase())) return false;
+  return true;
+}
+
 async function loadBinance(): Promise<ExternalRecord[]> {
   const rows = await readRange("'Edo cuenta binance'!A1:N100000");
   const out: ExternalRecord[] = [];
@@ -319,6 +341,7 @@ async function loadBinance(): Promise<ExternalRecord[]> {
         coin: r[8] ?? null,
         change,
         remark: r[10] ?? null,
+        relevant: isRelevantBinance(r[5], r[6], r[8]),
       },
     });
   }
@@ -333,11 +356,24 @@ async function importExternalSources(db: any, output: string[]) {
   const sources: { sourceType: string; sourceAccount: string; records: ExternalRecord[] }[] = [
     { sourceType: 'bank_statement', sourceAccount: 'EDO CTA BS', records: await loadEdoCtaBs() },
     { sourceType: 'cash_count', sourceAccount: 'EDO CTA CASH', records: await loadEdoCtaCash() },
-    { sourceType: 'binance_statement', sourceAccount: 'Edo cuenta binance', records: await loadBinance() },
+    { sourceType: 'binance_statement', sourceAccount: 'BINANCE CH', records: await loadBinance() },
   ];
   const batchId = `sources-${new Date().toISOString()}`;
 
   output.push('== Estados externos ==');
+
+  // Limpieza unica: cargas antiguas de Binance quedaron bajo el source_account
+  // 'Edo cuenta binance'. Toda la app usa 'BINANCE CH', asi que se eliminan.
+  await db.query(
+    `DELETE FROM reconciliations r USING external_transactions et
+     WHERE r.external_transaction_id = et.id
+       AND et.source_type='binance_statement' AND et.source_account='Edo cuenta binance'`,
+  );
+  const legacy = await db.query(
+    `DELETE FROM external_transactions
+     WHERE source_type='binance_statement' AND source_account='Edo cuenta binance'`,
+  );
+  if ((legacy.rowCount ?? 0) > 0) output.push(`Limpieza: ${legacy.rowCount} filas legacy 'Edo cuenta binance' eliminadas`);
   for (const { sourceType, sourceAccount, records } of sources) {
     await db.query(
       `DELETE FROM reconciliations r USING external_transactions et
@@ -726,6 +762,192 @@ async function suggestBsMatches(db: any, output: string[]) {
   output.push(`Identidades univocas: ${identityMap.size} | ambiguas: ${ambiguousIdentities}`);
   output.push(`Pendientes evaluados: ${ledger.length} | filas disponibles: ${statements.length}`);
   output.push(`Operaciones sugeridas: ${suggestions.length} | enlaces sugeridos: ${inserted}`);
+}
+
+// Matcher BINANCE CH: cruza el libro (fund_movements de BINANCE CH) contra el
+// estado de cuenta oficial (external_transactions binance_statement relevantes)
+// por monto + direccion + cercania de fecha. Genera sugerencias 'suggested'
+// para aprobacion humana; respeta 'confirmed' y 'rejected'. Portado de
+// importer/src/match-binance.ts para que corra tambien en la nube.
+async function suggestBinanceMatches(db: any, output: string[]) {
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const dayDiff = (a: string, b: string) => Math.abs((Date.parse(a) - Date.parse(b)) / 86400000);
+  const FEE_EPS = 0.02;
+
+  type BinLedger = { id: number; date: string; direction: string; amount: number; nombre: string };
+  type BinStmt = { id: number; date: string; direction: string; amount: number; operation: string };
+  type BinMatch = { ledgerId: number; stmtId: number; amount: number; confidence: number; reason: string };
+
+  const PASSES_1TO1 = [
+    { maxDays: 0, eps: 0, confidence: 0.99, reason: 'monto y fecha exactos' },
+    { maxDays: 1, eps: 0, confidence: 0.9, reason: 'monto exacto, fecha +-1 dia' },
+    { maxDays: 0, eps: FEE_EPS, confidence: 0.88, reason: 'monto con tolerancia de fee, misma fecha' },
+    { maxDays: 1, eps: FEE_EPS, confidence: 0.82, reason: 'monto con tolerancia de fee, fecha +-1 dia' },
+    { maxDays: 3, eps: 0, confidence: 0.75, reason: 'monto exacto, fecha +-3 dias' },
+  ];
+
+  const findSubset = (target: number, items: { id: number; amount: number }[], eps: number, maxSize: number): number[] | null => {
+    const n = Math.min(items.length, 12);
+    const poolItems = items.slice(0, n);
+    const result: number[] = [];
+    const rec = (start: number, remaining: number, depth: number): boolean => {
+      if (Math.abs(remaining) <= eps && result.length >= 2) return true;
+      if (depth >= maxSize || start >= poolItems.length) return false;
+      for (let i = start; i < poolItems.length; i++) {
+        if (poolItems[i].amount - eps > remaining) continue;
+        result.push(poolItems[i].id);
+        if (rec(i + 1, round2(remaining - poolItems[i].amount), depth + 1)) return true;
+        result.pop();
+      }
+      return false;
+    };
+    return rec(0, target, 0) ? [...result] : null;
+  };
+
+  const accRes = await db.query(`SELECT id FROM accounts WHERE name='BINANCE CH'`);
+  if (!accRes.rows[0]) {
+    output.push('== Sugerencias Binance ==');
+    output.push('Cuenta BINANCE CH no encontrada; se omite.');
+    return;
+  }
+  const accId = accRes.rows[0].id;
+
+  await db.query(
+    `DELETE FROM reconciliations r USING fund_movements fm
+     WHERE r.fund_movement_id=fm.id AND fm.account_id=$1 AND r.status='suggested'`,
+    [accId],
+  );
+
+  const ledgerRes = await db.query(
+    `SELECT fm.id, fm.effective_at::date::text AS date, fm.direction, fm.usd_amount::float8 AS amount,
+            COALESCE(fm.source_payload->>'nombre','') AS nombre
+     FROM fund_movements fm
+     WHERE fm.account_id=$1 AND fm.status<>'voided'
+       AND NOT EXISTS (SELECT 1 FROM reconciliations r WHERE r.fund_movement_id=fm.id AND r.status<>'rejected')`,
+    [accId],
+  );
+  const stmtRes = await db.query(
+    `SELECT et.id, (et.effective_at AT TIME ZONE 'America/Caracas')::date::text AS date,
+            et.direction, et.native_amount::float8 AS amount,
+            COALESCE(et.raw_payload->>'operation','') AS operation
+     FROM external_transactions et
+     WHERE et.source_type='binance_statement' AND et.source_account='BINANCE CH'
+       AND (et.raw_payload->>'relevant')::boolean
+       AND (et.effective_at AT TIME ZONE 'America/Caracas')::date >= '2026-01-01'
+       AND NOT EXISTS (SELECT 1 FROM reconciliations r WHERE r.external_transaction_id=et.id AND r.status<>'rejected')`,
+  );
+
+  const ledger: BinLedger[] = ledgerRes.rows.map((r: any) => ({ ...r, amount: round2(r.amount) }));
+  const stmt: BinStmt[] = stmtRes.rows.map((r: any) => ({ ...r, amount: round2(r.amount) }));
+
+  const usedLedger = new Set<number>();
+  const usedStmt = new Set<number>();
+  const matches: BinMatch[] = [];
+
+  // Fase 1: 1:1
+  for (const pass of PASSES_1TO1) {
+    for (const l of ledger) {
+      if (usedLedger.has(l.id)) continue;
+      const best = stmt
+        .filter((s) => !usedStmt.has(s.id) && s.direction === l.direction
+          && Math.abs(s.amount - l.amount) <= pass.eps && dayDiff(l.date, s.date) <= pass.maxDays)
+        .sort((a, b) => (Math.abs(a.amount - l.amount) - Math.abs(b.amount - l.amount))
+          || (dayDiff(l.date, a.date) - dayDiff(l.date, b.date)))[0];
+      if (best) {
+        usedLedger.add(l.id); usedStmt.add(best.id);
+        matches.push({ ledgerId: l.id, stmtId: best.id, amount: l.amount, confidence: pass.confidence, reason: pass.reason });
+      }
+    }
+  }
+
+  // Fase 1.5: P2P del dia completo (caso seguro, sin subconjuntos)
+  const isLedgerP2P = (l: BinLedger) => l.nombre.toLowerCase().includes('binance p2p');
+  const isStmtP2P = (s: BinStmt) => s.operation.toLowerCase() === 'p2p trading';
+  const dayKey = (date: string, dir: string) => `${date}|${dir}`;
+  const ledgerP2PByDay = new Map<string, BinLedger[]>();
+  for (const l of ledger) {
+    if (usedLedger.has(l.id) || !isLedgerP2P(l)) continue;
+    const k = dayKey(l.date, l.direction);
+    (ledgerP2PByDay.get(k) ?? ledgerP2PByDay.set(k, []).get(k)!).push(l);
+  }
+  for (const [k, ls] of ledgerP2PByDay) {
+    if (ls.length !== 1) continue;
+    const l = ls[0];
+    const [date, dir] = k.split('|');
+    const dayStmt = stmt.filter((s) => !usedStmt.has(s.id) && isStmtP2P(s) && s.date === date && s.direction === dir);
+    if (dayStmt.length < 2) continue;
+    const sum = round2(dayStmt.reduce((a, s) => a + s.amount, 0));
+    if (Math.abs(sum - l.amount) <= FEE_EPS) {
+      usedLedger.add(l.id);
+      for (const s of dayStmt) {
+        usedStmt.add(s.id);
+        matches.push({ ledgerId: l.id, stmtId: s.id, amount: s.amount, confidence: 0.9,
+          reason: `P2P del dia completo: ${dayStmt.length} ordenes del estado de cuenta suman el movimiento del libro` });
+      }
+    }
+  }
+
+  // Fase 2: por suma (divididos)
+  for (const maxDays of [0, 1]) {
+    const conf = maxDays === 0 ? 0.8 : 0.7;
+    for (const l of ledger) {
+      if (usedLedger.has(l.id)) continue;
+      const cand = stmt.filter((s) => !usedStmt.has(s.id) && s.direction === l.direction && dayDiff(l.date, s.date) <= maxDays)
+        .sort((a, b) => b.amount - a.amount);
+      const subset = findSubset(l.amount, cand, FEE_EPS, 4);
+      if (subset) {
+        usedLedger.add(l.id);
+        for (const sid of subset) {
+          usedStmt.add(sid);
+          const s = stmt.find((x) => x.id === sid)!;
+          matches.push({ ledgerId: l.id, stmtId: sid, amount: s.amount, confidence: conf,
+            reason: `libro dividido en ${subset.length} ordenes del estado de cuenta${maxDays ? ' (fecha +-1 dia)' : ''}` });
+        }
+      }
+    }
+    for (const s of stmt) {
+      if (usedStmt.has(s.id)) continue;
+      const cand = ledger.filter((l) => !usedLedger.has(l.id) && l.direction === s.direction && dayDiff(s.date, l.date) <= maxDays)
+        .sort((a, b) => b.amount - a.amount);
+      const subset = findSubset(s.amount, cand, FEE_EPS, 4);
+      if (subset) {
+        usedStmt.add(s.id);
+        for (const lid of subset) {
+          usedLedger.add(lid);
+          const l = ledger.find((x) => x.id === lid)!;
+          matches.push({ ledgerId: lid, stmtId: s.id, amount: l.amount, confidence: conf,
+            reason: `fila del estado de cuenta cubre ${subset.length} movimientos del libro${maxDays ? ' (fecha +-1 dia)' : ''}` });
+        }
+      }
+    }
+  }
+
+  let inserted = 0;
+  for (const m of matches) {
+    const r = await db.query(
+      `INSERT INTO reconciliations
+         (fund_movement_id, external_transaction_id, allocated_native_amount, status, confidence, reasons)
+       VALUES ($1, $2, $3, 'suggested', $4, $5)
+       ON CONFLICT (fund_movement_id, external_transaction_id) DO NOTHING`,
+      [m.ledgerId, m.stmtId, m.amount, m.confidence, JSON.stringify([m.reason])],
+    );
+    inserted += r.rowCount ?? 0;
+  }
+
+  await db.query(
+    `INSERT INTO audit_events (actor_type, actor_id, action, entity_type, entity_id, after_state)
+     VALUES ('agent', 'match-binance', 'suggest_reconciliations', 'account', 'BINANCE CH', $1)`,
+    [JSON.stringify({ ledger_unmatched_before: ledger.length, stmt_unmatched_before: stmt.length, suggested: inserted })],
+  );
+
+  const byConf = new Map<number, number>();
+  for (const m of matches) byConf.set(m.confidence, (byConf.get(m.confidence) ?? 0) + 1);
+  output.push('== Sugerencias Binance ==');
+  output.push(`Libro sin conciliar: ${ledger.length} | estado relevante sin conciliar: ${stmt.length}`);
+  output.push(`Sugerencias creadas: ${inserted}` + (byConf.size
+    ? ` (${[...byConf].sort((a, b) => b[0] - a[0]).map(([c, n]) => `conf ${c}: ${n}`).join(', ')})`
+    : ''));
+  output.push(`Libro sin pareja: ${ledger.length - usedLedger.size} | estado sin pareja: ${stmt.length - usedStmt.size}`);
 }
 
 export type CloudSyncPhase =
@@ -1119,6 +1341,7 @@ export async function syncGoogleSheetCloud(
     if (phase === 'suggestions') {
       await db.query('BEGIN');
       await suggestBsMatches(db, output);
+      await suggestBinanceMatches(db, output);
       await db.query('COMMIT');
       output.push('== Listo ==');
       return { ok: true, output: output.join('\n') };
