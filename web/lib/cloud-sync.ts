@@ -291,10 +291,19 @@ async function loadEdoCtaCash(): Promise<ExternalRecord[]> {
 
 function parseBinanceTime(v: unknown): string | null {
   if (typeof v === 'number') return new Date(Math.round((v - 25569) * 86400 * 1000)).toISOString();
-  const m = String(v ?? '').match(/^(\d{2})-(\d{2})-(\d{2}) (\d{2}:\d{2}:\d{2})$/);
-  if (!m) return null;
-  return `20${m[1]}-${m[2]}-${m[3]}T${m[4]}-04:00`;
+  const s = String(v ?? '').trim();
+  // Formato de 4 digitos de ano: "2026-07-04 20:00:00"
+  let m = s.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}T${m[4]}-04:00`;
+  // Formato de 2 digitos de ano: "25-12-19 21:01:07"
+  m = s.match(/^(\d{2})-(\d{2})-(\d{2})[ T](\d{2}:\d{2}:\d{2})$/);
+  if (m) return `20${m[1]}-${m[2]}-${m[3]}T${m[4]}-04:00`;
+  return null;
 }
+
+// numeric(24,8): hasta 16 digitos enteros. Montos mayores (p.ej. un id de orden
+// que cayo en la columna equivocada) se descartan en vez de reventar el insert.
+const BINANCE_MAX_AMOUNT = 1e16 - 1;
 
 // Regla confirmada (12-jun-2026, binance-rules.ts): solo se concilian filas de
 // Coin USDT, excluyendo la cuenta "USD-M Futures" y los movimientos internos
@@ -320,28 +329,56 @@ function isRelevantBinance(account: unknown, operation: unknown, coin: unknown):
 
 async function loadBinance(): Promise<ExternalRecord[]> {
   const rows = await readRange("'Edo cuenta binance'!A1:N100000");
+
+  // La hoja puede estar corrida de columna (p.ej. si se borro una columna), asi
+  // que se ubican las columnas por el NOMBRE del encabezado, no por posicion fija.
+  const WANT: Record<string, string> = {
+    user_id: 'user id', time: 'time', account: 'account',
+    operation: 'operation', coin: 'coin', change: 'change', remark: 'remark',
+  };
+  let headerIdx = -1;
+  const col: Record<string, number> = {};
+  for (let i = 0; i < rows.length; i++) {
+    const map: Record<string, number> = {};
+    (rows[i] ?? []).forEach((cell, j) => {
+      const label = String(cell ?? '').trim().toLowerCase();
+      for (const [key, name] of Object.entries(WANT)) if (label === name) map[key] = j;
+    });
+    if (map.time != null && map.change != null) { headerIdx = i; Object.assign(col, map); break; }
+  }
+  if (headerIdx < 0 || col.change == null || col.time == null) {
+    throw new Error("No se encontro el encabezado de 'Edo cuenta binance' (columnas Time/Change). Revisa la hoja.");
+  }
+
+  const get = (r: unknown[], key: string): unknown => (col[key] != null ? r[col[key]] ?? null : null);
   const out: ExternalRecord[] = [];
-  for (const [i, r] of rows.entries()) {
-    const time = parseBinanceTime(r[3]);
-    const change = num(r[9]);
+  for (let i = headerIdx + 1; i < rows.length; i++) {
+    const r = rows[i] ?? [];
+    const time = parseBinanceTime(get(r, 'time'));
+    const change = num(get(r, 'change'));
     if (!time || change == null) continue;
+    const amount = Math.abs(change);
+    if (!(amount > 0) || amount > BINANCE_MAX_AMOUNT) continue; // descarta ceros y desbordes
+    const account = get(r, 'account');
+    const operation = get(r, 'operation');
+    const coin = get(r, 'coin');
     out.push({
       externalId: String(i + 1),
       effectiveAt: time,
       direction: change >= 0 ? 'inflow' : 'outflow',
-      currency: String(r[8] ?? '').trim() || null,
-      amount: Math.abs(change),
-      description: String(r[6] ?? '').trim() || null,
+      currency: String(coin ?? '').trim() || null,
+      amount,
+      description: String(operation ?? '').trim() || null,
       payload: {
         row_number: i + 1,
-        user_id: r[2] ?? null,
-        time: r[3],
-        account: r[5] ?? null,
-        operation: r[6] ?? null,
-        coin: r[8] ?? null,
+        user_id: get(r, 'user_id'),
+        time: get(r, 'time'),
+        account,
+        operation,
+        coin,
         change,
-        remark: r[10] ?? null,
-        relevant: isRelevantBinance(r[5], r[6], r[8]),
+        remark: get(r, 'remark'),
+        relevant: isRelevantBinance(account, operation, coin),
       },
     });
   }
