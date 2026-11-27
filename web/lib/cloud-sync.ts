@@ -364,6 +364,15 @@ async function importExternalSources(db: any, output: string[]) {
 
   // Limpieza unica: cargas antiguas de Binance quedaron bajo el source_account
   // 'Edo cuenta binance'. Toda la app usa 'BINANCE CH', asi que se eliminan.
+  // sheet_corrections referencia reconciliations (FK sin ON DELETE): se desvincula
+  // antes de borrar para no violar la llave (la correccion conserva su contexto).
+  await db.query(
+    `UPDATE sheet_corrections sc SET reconciliation_id = NULL
+     FROM reconciliations r
+     JOIN external_transactions et ON et.id = r.external_transaction_id
+     WHERE sc.reconciliation_id = r.id
+       AND et.source_type='binance_statement' AND et.source_account='Edo cuenta binance'`,
+  );
   await db.query(
     `DELETE FROM reconciliations r USING external_transactions et
      WHERE r.external_transaction_id = et.id
@@ -375,6 +384,13 @@ async function importExternalSources(db: any, output: string[]) {
   );
   if ((legacy.rowCount ?? 0) > 0) output.push(`Limpieza: ${legacy.rowCount} filas legacy 'Edo cuenta binance' eliminadas`);
   for (const { sourceType, sourceAccount, records } of sources) {
+    await db.query(
+      `UPDATE sheet_corrections sc SET reconciliation_id = NULL
+       FROM reconciliations r
+       JOIN external_transactions et ON et.id = r.external_transaction_id
+       WHERE sc.reconciliation_id = r.id AND et.source_type=$1 AND et.source_account=$2`,
+      [sourceType, sourceAccount],
+    );
     await db.query(
       `DELETE FROM reconciliations r USING external_transactions et
        WHERE r.external_transaction_id = et.id AND et.source_type=$1 AND et.source_account=$2`,
@@ -424,6 +440,11 @@ async function importExternalSources(db: any, output: string[]) {
 }
 
 async function reconstructBsLinks(db: any, output: string[]) {
+  await db.query(
+    `UPDATE sheet_corrections SET reconciliation_id = NULL
+     WHERE reconciliation_id IN (SELECT id FROM reconciliations WHERE reasons @> $1::jsonb)`,
+    [JSON.stringify([BS_LINK_REASON])],
+  );
   await db.query(`DELETE FROM reconciliations WHERE reasons @> $1::jsonb`, [JSON.stringify([BS_LINK_REASON])]);
   // La formula de EDO CTA BS enlaza filas por numero de fila de MOVIMIENTOS.
   // Se resuelve todo en SQL para no hacer miles de viajes Vercel -> Supabase.
@@ -718,6 +739,12 @@ async function suggestBsMatches(db: any, output: string[]) {
   }
 
   await db.query(
+    `UPDATE sheet_corrections SET reconciliation_id = NULL
+     WHERE reconciliation_id IN (
+       SELECT id FROM reconciliations WHERE status='suggested' AND reasons @> $1::jsonb)`,
+    [JSON.stringify([BS_MATCH_REASON])],
+  );
+  await db.query(
     `DELETE FROM reconciliations
      WHERE status='suggested' AND reasons @> $1::jsonb`,
     [JSON.stringify([BS_MATCH_REASON])],
@@ -812,6 +839,12 @@ async function suggestBinanceMatches(db: any, output: string[]) {
   }
   const accId = accRes.rows[0].id;
 
+  await db.query(
+    `UPDATE sheet_corrections sc SET reconciliation_id = NULL
+     FROM reconciliations r JOIN fund_movements fm ON fm.id = r.fund_movement_id
+     WHERE sc.reconciliation_id = r.id AND fm.account_id=$1 AND r.status='suggested'`,
+    [accId],
+  );
   await db.query(
     `DELETE FROM reconciliations r USING fund_movements fm
      WHERE r.fund_movement_id=fm.id AND fm.account_id=$1 AND r.status='suggested'`,
